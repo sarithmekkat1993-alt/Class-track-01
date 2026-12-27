@@ -1,0 +1,6 @@
+{
+  "name": "Class Track",
+  "description": "Academic performance management system for Dr. Ambedkar College, Pattambi, with role-based dashboards, real-time exam mark entry, audit logs, analytics, and bilingual English/Malayalam support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

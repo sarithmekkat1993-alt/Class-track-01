@@ -1,0 +1,273 @@
+{
+  "entities": {
+    "Institution": {
+      "title": "Institution",
+      "description": "Educational institution record supporting multi-institution readiness.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Full institution name." },
+        "code": { "type": "string", "description": "Short institution code." },
+        "location": { "type": "string", "description": "City, state, country." },
+        "ownerUid": { "type": "string", "description": "Creator admin UID." },
+        "active": { "type": "boolean", "description": "Whether institution is active." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["name", "code", "location", "ownerUid", "active", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Application user with role-based access control and approval status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID." },
+        "name": { "type": "string", "description": "Full display name." },
+        "email": { "type": "string", "description": "Google account email (PII)." },
+        "phone": { "type": "string", "description": "Phone number (PII)." },
+        "role": { "type": "string", "enum": ["ADMIN", "HOD", "TEACHER", "VIEWER"], "description": "RBAC role." },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "INACTIVE"], "description": "Approval state." },
+        "institutionId": { "type": "string", "description": "Associated institution ID." },
+        "departmentId": { "type": "string", "description": "Assigned department ID for HOD/Teacher." },
+        "departmentName": { "type": "string", "description": "Denormalized department name." },
+        "language": { "type": "string", "enum": ["en", "ml"], "description": "Preferred UI language." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["uid", "name", "email", "phone", "role", "status", "institutionId", "departmentId", "departmentName", "language", "createdAt", "updatedAt"]
+    },
+    "Department": {
+      "title": "Department",
+      "description": "Academic department within an institution.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "hodUid": { "type": "string" },
+        "hodName": { "type": "string" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "name", "code", "hodUid", "hodName", "active", "createdAt", "updatedAt"]
+    },
+    "AcademicYear": {
+      "title": "AcademicYear",
+      "description": "Academic year period (e.g., 2026-27).",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "label": { "type": "string" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "label", "active", "createdAt", "updatedAt"]
+    },
+    "Course": {
+      "title": "Course",
+      "description": "Degree or diploma course under a department.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "departmentId": { "type": "string" },
+        "departmentName": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "durationYears": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "departmentId", "departmentName", "name", "code", "durationYears", "active", "createdAt", "updatedAt"]
+    },
+    "Batch": {
+      "title": "Batch",
+      "description": "Class/batch cohort within a course and academic year.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "departmentId": { "type": "string" },
+        "courseId": { "type": "string" },
+        "courseName": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "name": { "type": "string" },
+        "semester": { "type": "string" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "departmentId", "courseId", "courseName", "academicYear", "name", "semester", "active", "createdAt", "updatedAt"]
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Academic subject belonging to a course/department.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "departmentId": { "type": "string" },
+        "courseId": { "type": "string" },
+        "courseName": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "semester": { "type": "string" },
+        "assignedTeacherUids": { "type": "array", "description": "Bounded list of teacher UIDs." },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "departmentId", "courseId", "courseName", "name", "code", "semester", "assignedTeacherUids", "active", "createdAt", "updatedAt"]
+    },
+    "TeacherAssignment": {
+      "title": "TeacherAssignment",
+      "description": "Assignment mapping a teacher to a subject and batch.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "departmentId": { "type": "string" },
+        "teacherUid": { "type": "string" },
+        "teacherName": { "type": "string" },
+        "courseId": { "type": "string" },
+        "courseName": { "type": "string" },
+        "batchId": { "type": "string" },
+        "batchName": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectName": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "departmentId", "teacherUid", "teacherName", "courseId", "courseName", "batchId", "batchName", "subjectId", "subjectName", "academicYear", "active", "createdAt", "updatedAt"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Student record with unique student ID and denormalized teacher access list.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "departmentId": { "type": "string" },
+        "departmentName": { "type": "string" },
+        "courseId": { "type": "string" },
+        "courseName": { "type": "string" },
+        "batchId": { "type": "string" },
+        "batchName": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "studentCode": { "type": "string", "description": "Unique college register/student ID." },
+        "name": { "type": "string" },
+        "rollNumber": { "type": "string" },
+        "assignedTeacherUids": { "type": "array", "description": "Teachers authorized to view/score this student." },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "departmentId", "departmentName", "courseId", "courseName", "batchId", "batchName", "academicYear", "studentCode", "name", "rollNumber", "assignedTeacherUids", "active", "createdAt", "updatedAt"]
+    },
+    "Examination": {
+      "title": "Examination",
+      "description": "Subject examination with configurable maximum marks and pass marks.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "departmentId": { "type": "string" },
+        "courseId": { "type": "string" },
+        "courseName": { "type": "string" },
+        "batchId": { "type": "string" },
+        "batchName": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectName": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "name": { "type": "string" },
+        "examType": { "type": "string", "enum": ["MONTHLY_TEST", "WEEKLY_TEST", "INTERNAL_EXAM", "ASSIGNMENT", "MODEL_EXAM", "PRACTICAL_EXAM", "SPECIAL_TEST"] },
+        "examDate": { "type": "string", "description": "ISO date yyyy-MM-dd." },
+        "maxMarks": { "type": "number" },
+        "passMarks": { "type": "number" },
+        "allowNegative": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["DRAFT", "IN_PROGRESS", "SUBMITTED", "LOCKED"] },
+        "enteredCount": { "type": "integer" },
+        "totalStudents": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "authorizedTeacherUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "departmentId", "courseId", "courseName", "batchId", "batchName", "subjectId", "subjectName", "academicYear", "name", "examType", "examDate", "maxMarks", "passMarks", "allowNegative", "status", "enteredCount", "totalStudents", "createdByUid", "createdByName", "authorizedTeacherUids", "createdAt", "updatedAt"]
+    },
+    "Mark": {
+      "title": "Mark",
+      "description": "Student examination mark keyed deterministically by examId_studentId.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "departmentId": { "type": "string" },
+        "courseId": { "type": "string" },
+        "batchId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectName": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "examId": { "type": "string" },
+        "examName": { "type": "string" },
+        "examDate": { "type": "string" },
+        "examType": { "type": "string" },
+        "examLocked": { "type": "boolean" },
+        "studentId": { "type": "string" },
+        "studentCode": { "type": "string" },
+        "studentName": { "type": "string" },
+        "marksObtained": { "type": "number" },
+        "maxMarks": { "type": "number" },
+        "passMarks": { "type": "number" },
+        "allowNegative": { "type": "boolean" },
+        "percentage": { "type": "number" },
+        "status": { "type": "string", "enum": ["PASS", "FAIL", "ABSENT", "INCOMPLETE"] },
+        "absent": { "type": "boolean" },
+        "incomplete": { "type": "boolean" },
+        "remarks": { "type": "string" },
+        "enteredByUid": { "type": "string" },
+        "enteredByName": { "type": "string" },
+        "authorizedTeacherUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "departmentId", "courseId", "batchId", "subjectId", "subjectName", "academicYear", "examId", "examName", "examDate", "examType", "examLocked", "studentId", "studentCode", "studentName", "marksObtained", "maxMarks", "passMarks", "allowNegative", "percentage", "status", "absent", "incomplete", "remarks", "enteredByUid", "enteredByName", "authorizedTeacherUids", "createdAt", "updatedAt"]
+    },
+    "MarkAuditLog": {
+      "title": "MarkAuditLog",
+      "description": "Immutable append-only audit trail of mark creations and updates.",
+      "type": "object",
+      "properties": {
+        "institutionId": { "type": "string" },
+        "departmentId": { "type": "string" },
+        "examId": { "type": "string" },
+        "examName": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectName": { "type": "string" },
+        "studentId": { "type": "string" },
+        "studentCode": { "type": "string" },
+        "studentName": { "type": "string" },
+        "previousMark": { "type": "string" },
+        "updatedMark": { "type": "string" },
+        "previousStatus": { "type": "string" },
+        "updatedStatus": { "type": "string" },
+        "changedByUid": { "type": "string" },
+        "changedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["institutionId", "departmentId", "examId", "examName", "subjectId", "subjectName", "studentId", "studentCode", "studentName", "previousMark", "updatedMark", "previousStatus", "updatedStatus", "changedByUid", "changedByName", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/institutions/{institutionId}": { "schema": { "$ref": "#/entities/Institution" }, "description": "Institutions collection." },
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "User accounts and RBAC profiles." },
+    "/departments/{departmentId}": { "schema": { "$ref": "#/entities/Department" }, "description": "College departments." },
+    "/academic_years/{yearId}": { "schema": { "$ref": "#/entities/AcademicYear" }, "description": "Academic years." },
+    "/courses/{courseId}": { "schema": { "$ref": "#/entities/Course" }, "description": "Courses within departments." },
+    "/batches/{batchId}": { "schema": { "$ref": "#/entities/Batch" }, "description": "Batches/classes within courses." },
+    "/subjects/{subjectId}": { "schema": { "$ref": "#/entities/Subject" }, "description": "Subjects within courses." },
+    "/teacher_assignments/{assignmentId}": { "schema": { "$ref": "#/entities/TeacherAssignment" }, "description": "Teacher-subject-batch mappings." },
+    "/students/{studentId}": { "schema": { "$ref": "#/entities/Student" }, "description": "Student records." },
+    "/examinations/{examId}": { "schema": { "$ref": "#/entities/Examination" }, "description": "Examinations per subject/batch." },
+    "/marks/{markId}": { "schema": { "$ref": "#/entities/Mark" }, "description": "Examination marks keyed as examId_studentId." },
+    "/mark_audit_logs/{logId}": { "schema": { "$ref": "#/entities/MarkAuditLog" }, "description": "Immutable mark audit log entries." }
+  }
+}
