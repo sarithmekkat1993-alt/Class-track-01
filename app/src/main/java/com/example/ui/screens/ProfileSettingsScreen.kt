@@ -16,11 +16,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,31 +41,46 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.model.ServerConfig
 import com.example.data.model.SyncState
 import com.example.data.model.UserProfile
+import com.example.data.model.UserRole
 import com.example.ui.components.RoleBadge
 import com.example.ui.components.SyncStatusPill
 import com.example.ui.components.UserStatusPill
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.EmeraldPositive
 import com.example.ui.theme.NavyContainer
 import com.example.ui.theme.NavyPrimary
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun ProfileSettingsScreen(
     profile: UserProfile,
+    config: ServerConfig,
+    pendingSyncCount: Int,
+    serverStatusMessage: String?,
+    isBusy: Boolean,
     currentLang: String,
     syncState: SyncState,
     onToggleLanguage: (String) -> Unit,
     onSaveContact: (String, String) -> Unit,
+    onTestServer: (String) -> Unit,
+    onSaveServerUrl: (String) -> Unit,
+    onSyncNow: () -> Unit,
+    onTriggerBackup: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     val s = LocalAppStrings.current
     var name by remember(profile.name) { mutableStateOf(profile.name) }
     var phone by remember(profile.phone) { mutableStateOf(profile.phone) }
+    var serverUrl by remember(config.serverUrl) { mutableStateOf(config.serverUrl) }
+    val fmt = remember { SimpleDateFormat("dd MMM, HH:mm", Locale.US) }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -127,6 +144,101 @@ fun ProfileSettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Dns, null, tint = NavyPrimary)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Local VPN Server & Sync", style = MaterialTheme.typography.titleMedium)
+                        }
+                        SyncStatusPill(syncState)
+                    }
+
+                    Text(
+                        text = if (config.usesRemoteVpnServer) {
+                            val last = if (config.lastSyncMs > 0L) fmt.format(Date(config.lastSyncMs)) else "Never"
+                            "Connected mode • Queued offline: $pendingSyncCount • Last sync: $last"
+                        } else {
+                            "On-Device Local Mode (Room SQLite). Enter your college WireGuard/LAN server URL below to sync across phones."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    OutlinedTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = { Text("VPN / LAN Server URL") },
+                        placeholder = { Text("http://10.8.0.1:8080") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("profile_server_url_input"),
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { onSaveServerUrl(serverUrl) },
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f).height(48.dp),
+                        ) { Text("Save URL") }
+                        Button(
+                            onClick = { onTestServer(serverUrl) },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("profile_test_server_button"),
+                        ) { Text("Test Connection") }
+                    }
+
+                    if (!serverStatusMessage.isNullOrBlank()) {
+                        Text(
+                            text = serverStatusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (serverStatusMessage.startsWith("Connected") || serverStatusMessage.startsWith("Saved") || serverStatusMessage.startsWith("Switched")) {
+                                EmeraldPositive
+                            } else {
+                                CrimsonAlert
+                            },
+                        )
+                    }
+
+                    if (config.usesRemoteVpnServer) {
+                        Button(
+                            onClick = onSyncNow,
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldPositive),
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("sync_now_button"),
+                        ) {
+                            Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (pendingSyncCount > 0) "Sync Now ($pendingSyncCount queued)" else "Sync Now")
+                        }
+                    }
+
+                    if (profile.parsedRole == UserRole.ADMIN && config.usesRemoteVpnServer) {
+                        OutlinedButton(
+                            onClick = onTriggerBackup,
+                            enabled = !isBusy,
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("server_backup_button"),
+                        ) {
+                            Icon(Icons.Filled.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Backup College Server")
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Account Details", style = MaterialTheme.typography.titleMedium)
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(s.fullName) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = phone, onValueChange = { phone = it }, label = { Text(s.phoneNumber) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -148,16 +260,13 @@ fun ProfileSettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Security, null, tint = NavyPrimary)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Sync & Security", style = MaterialTheme.typography.titleMedium)
-                        }
-                        SyncStatusPill(syncState)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Security, null, tint = NavyPrimary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Local Security Architecture", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
-                        "• Institution: ${s.collegeName}\n• Cloud Firestore offline persistence enabled (100 MB cache)\n• Role-based security rules enforced server-side\n• Immutable append-only mark audit trail",
+                        "• Institution: ${s.collegeName}\n• On-device Room SQLite storage (100% offline-ready)\n• PBKDF2 / scrypt salted password hashing\n• Server-side RBAC + immutable mark audit trail\n• Works privately over WireGuard / OpenVPN / Tailscale",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

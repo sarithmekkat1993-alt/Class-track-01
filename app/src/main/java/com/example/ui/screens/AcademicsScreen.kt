@@ -71,6 +71,7 @@ import com.example.ui.theme.EmeraldPositive
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.NavyPrimary
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 enum class AcademicsTab { STUDENTS, STRUCTURE, USERS, AUDIT }
@@ -247,7 +248,8 @@ fun AcademicsScreen(
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text("${log.studentName} (${log.studentCode})", style = MaterialTheme.typography.titleSmall)
                                             Text("${log.subjectName} • ${log.examName}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            Text("By ${log.changedByName} • ${log.createdAt?.toDate()?.let { fmt.format(it) } ?: "Pending"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            val stamp = if (log.createdAtMs > 0L) fmt.format(Date(log.createdAtMs)) else "Local"
+                                            Text("By ${log.changedByName} • $stamp", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                         Column(horizontalAlignment = Alignment.End) {
                                             Text("${log.previousMark} → ${log.updatedMark}", style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMono), color = NavyPrimary)

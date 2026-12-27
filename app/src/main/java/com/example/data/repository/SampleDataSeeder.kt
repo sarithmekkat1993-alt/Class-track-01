@@ -1,141 +1,118 @@
 package com.example.data.repository
 
 import com.example.data.analytics.AnalyticsEngine
+import com.example.data.local.ClassTrackDao
+import com.example.data.local.PendingSyncOpEntity
+import com.example.data.local.toEntity
+import com.example.data.model.AcademicYear
+import com.example.data.model.Batch
+import com.example.data.model.Course
 import com.example.data.model.DEFAULT_INSTITUTION_ID
+import com.example.data.model.Department
 import com.example.data.model.ExamStatus
 import com.example.data.model.ExamType
+import com.example.data.model.Examination
+import com.example.data.model.Mark
 import com.example.data.model.MarkStatus
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
+import com.example.data.model.Student
+import com.example.data.model.Subject
+import com.example.data.network.LocalLanApiClient.Companion.markSavePayload
+import com.example.data.network.LocalLanApiClient.Companion.toJson
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.tasks.await
 
 /**
  * Optional one-tap Admin utility that writes clearly labeled sample data for
- * Dr. Ambedkar College, Pattambi into Cloud Firestore so admins can immediately
- * test dashboards, mark entry, charts, and PDF/CSV exports. Never invoked silently.
+ * Dr. Ambedkar College, Pattambi into the local Room SQLite database (and queues
+ * sync ops when a Local VPN server URL is configured). Never invoked silently.
  */
 object SampleDataSeeder {
 
     suspend fun seedCollegeSampleData(
-        db: FirebaseFirestore,
+        dao: ClassTrackDao,
         adminUid: String,
         adminName: String,
+        enqueueForSync: Boolean,
     ): Result<Unit> = try {
         val instId = DEFAULT_INSTITUTION_ID
-        val ts = FieldValue.serverTimestamp()
+        val now = System.currentTimeMillis()
+
+        suspend fun queueIfNeeded(entity: String, action: String, json: String) {
+            if (enqueueForSync) {
+                dao.enqueueOp(
+                    PendingSyncOpEntity(
+                        entity = entity,
+                        action = action,
+                        payloadJson = json,
+                        createdAtMs = now,
+                    )
+                )
+            }
+        }
 
         // 1. Academic Year
-        db.collection("academic_years").document("ay_2026_27").set(
-            mapOf(
-                "institutionId" to instId, "label" to "2026-27", "active" to true,
-                "createdAt" to ts, "updatedAt" to ts,
-            )
-        ).await()
+        val ay = AcademicYear(id = "ay_2026_27", institutionId = instId, label = "2026-27", active = true, createdAtMs = now, updatedAtMs = now)
+        dao.upsertAcademicYear(ay.toEntity())
+        queueIfNeeded("academic_years", "UPSERT", ay.toJson().toString())
 
         // 2. Departments
         val depts = listOf(
-            Triple("dept_cs", "Computer Science", "CS"),
-            Triple("dept_comm", "Commerce", "COM"),
-            Triple("dept_eng", "English", "ENG"),
+            Department("dept_cs", instId, "Computer Science", "CS", "", "Unassigned", true, now, now),
+            Department("dept_comm", instId, "Commerce", "COM", "", "Unassigned", true, now, now),
+            Department("dept_eng", instId, "English", "ENG", "", "Unassigned", true, now, now),
         )
-        depts.forEach { (id, name, code) ->
-            db.collection("departments").document(id).set(
-                mapOf(
-                    "institutionId" to instId, "name" to name, "code" to code,
-                    "hodUid" to "", "hodName" to "Unassigned", "active" to true,
-                    "createdAt" to ts, "updatedAt" to ts,
-                )
-            ).await()
-        }
+        dao.upsertDepartments(depts.map { it.toEntity() })
+        depts.forEach { queueIfNeeded("departments", "UPSERT", it.toJson().toString()) }
 
         // 3. Courses
-        data class CourseSeed(val id: String, val deptId: String, val deptName: String, val name: String, val code: String)
         val courses = listOf(
-            CourseSeed("course_bsc_cs", "dept_cs", "Computer Science", "BSc Computer Science", "BSCCS"),
-            CourseSeed("course_bcom", "dept_comm", "Commerce", "BCom Finance", "BCOMF"),
-            CourseSeed("course_ba_eng", "dept_eng", "English", "BA English Literature", "BAENG"),
+            Course("course_bsc_cs", instId, "dept_cs", "Computer Science", "BSc Computer Science", "BSCCS", 3L, true, now, now),
+            Course("course_bcom", instId, "dept_comm", "Commerce", "BCom Finance", "BCOMF", 3L, true, now, now),
+            Course("course_ba_eng", instId, "dept_eng", "English", "BA English Literature", "BAENG", 3L, true, now, now),
         )
-        courses.forEach { c ->
-            db.collection("courses").document(c.id).set(
-                mapOf(
-                    "institutionId" to instId, "departmentId" to c.deptId, "departmentName" to c.deptName,
-                    "name" to c.name, "code" to c.code, "durationYears" to 3L, "active" to true,
-                    "createdAt" to ts, "updatedAt" to ts,
-                )
-            ).await()
-        }
+        dao.upsertCourses(courses.map { it.toEntity() })
+        courses.forEach { queueIfNeeded("courses", "UPSERT", it.toJson().toString()) }
 
         // 4. Batches
-        data class BatchSeed(val id: String, val deptId: String, val courseId: String, val courseName: String, val name: String, val sem: String)
         val batches = listOf(
-            BatchSeed("batch_cs_s3", "dept_cs", "course_bsc_cs", "BSc Computer Science", "2025-28 Batch A", "Sem 3"),
-            BatchSeed("batch_com_s3", "dept_comm", "course_bcom", "BCom Finance", "2025-28 Batch A", "Sem 3"),
-            BatchSeed("batch_eng_s3", "dept_eng", "course_ba_eng", "BA English Literature", "2025-28 Batch A", "Sem 3"),
+            Batch("batch_cs_s3", instId, "dept_cs", "course_bsc_cs", "BSc Computer Science", "2026-27", "2025-28 Batch A", "Sem 3", true, now, now),
+            Batch("batch_com_s3", instId, "dept_comm", "course_bcom", "BCom Finance", "2026-27", "2025-28 Batch A", "Sem 3", true, now, now),
+            Batch("batch_eng_s3", instId, "dept_eng", "course_ba_eng", "BA English Literature", "2026-27", "2025-28 Batch A", "Sem 3", true, now, now),
         )
-        batches.forEach { b ->
-            db.collection("batches").document(b.id).set(
-                mapOf(
-                    "institutionId" to instId, "departmentId" to b.deptId, "courseId" to b.courseId,
-                    "courseName" to b.courseName, "academicYear" to "2026-27",
-                    "name" to b.name, "semester" to b.sem, "active" to true,
-                    "createdAt" to ts, "updatedAt" to ts,
-                )
-            ).await()
-        }
+        dao.upsertBatches(batches.map { it.toEntity() })
+        batches.forEach { queueIfNeeded("batches", "UPSERT", it.toJson().toString()) }
 
         // 5. Subjects
-        data class SubjSeed(val id: String, val deptId: String, val courseId: String, val courseName: String, val name: String, val code: String)
         val subjects = listOf(
-            SubjSeed("subj_ds", "dept_cs", "course_bsc_cs", "BSc Computer Science", "Data Structures", "CS301"),
-            SubjSeed("subj_dbms", "dept_cs", "course_bsc_cs", "BSc Computer Science", "Database Systems", "CS302"),
-            SubjSeed("subj_acc", "dept_comm", "course_bcom", "BCom Finance", "Corporate Accounting", "CM301"),
-            SubjSeed("subj_lit", "dept_eng", "course_ba_eng", "BA English Literature", "British Literature", "EN301"),
+            Subject("subj_ds", instId, "dept_cs", "course_bsc_cs", "BSc Computer Science", "Data Structures", "CS301", "Sem 3", listOf(adminUid), true, now, now),
+            Subject("subj_dbms", instId, "dept_cs", "course_bsc_cs", "BSc Computer Science", "Database Systems", "CS302", "Sem 3", listOf(adminUid), true, now, now),
+            Subject("subj_acc", instId, "dept_comm", "course_bcom", "BCom Finance", "Corporate Accounting", "CM301", "Sem 3", listOf(adminUid), true, now, now),
+            Subject("subj_lit", instId, "dept_eng", "course_ba_eng", "BA English Literature", "British Literature", "EN301", "Sem 3", listOf(adminUid), true, now, now),
         )
-        subjects.forEach { s ->
-            db.collection("subjects").document(s.id).set(
-                mapOf(
-                    "institutionId" to instId, "departmentId" to s.deptId, "courseId" to s.courseId,
-                    "courseName" to s.courseName, "name" to s.name, "code" to s.code,
-                    "semester" to "Sem 3", "assignedTeacherUids" to listOf(adminUid), "active" to true,
-                    "createdAt" to ts, "updatedAt" to ts,
-                )
-            ).await()
-        }
+        dao.upsertSubjects(subjects.map { it.toEntity() })
+        subjects.forEach { queueIfNeeded("subjects", "UPSERT", it.toJson().toString()) }
 
         // 6. Students
-        data class StudentSeed(val id: String, val deptId: String, val deptName: String, val courseId: String, val courseName: String, val batchId: String, val code: String, val name: String, val roll: String)
         val students = listOf(
-            StudentSeed("st_01", "dept_cs", "Computer Science", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "DAC25CS001", "Arun Menon", "1"),
-            StudentSeed("st_02", "dept_cs", "Computer Science", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "DAC25CS002", "Fathima Nasrin", "2"),
-            StudentSeed("st_03", "dept_cs", "Computer Science", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "DAC25CS003", "Vishnu Prasad", "3"),
-            StudentSeed("st_04", "dept_cs", "Computer Science", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "DAC25CS004", "Sneha Krishnan", "4"),
-            StudentSeed("st_05", "dept_comm", "Commerce", "course_bcom", "BCom Finance", "batch_com_s3", "DAC25CM001", "Muhammed Rafi", "1"),
-            StudentSeed("st_06", "dept_comm", "Commerce", "course_bcom", "BCom Finance", "batch_com_s3", "DAC25CM002", "Aswathy Raj", "2"),
-            StudentSeed("st_07", "dept_eng", "English", "course_ba_eng", "BA English Literature", "batch_eng_s3", "DAC25EN001", "Nandana Nair", "1"),
-            StudentSeed("st_08", "dept_eng", "English", "course_ba_eng", "BA English Literature", "batch_eng_s3", "DAC25EN002", "Joel Thomas", "2"),
+            Student("st_01", instId, "dept_cs", "Computer Science", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "2025-28 Batch A", "2026-27", "DAC25CS001", "Arun Menon", "1", listOf(adminUid), true, now, now),
+            Student("st_02", instId, "dept_cs", "Computer Science", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "2025-28 Batch A", "2026-27", "DAC25CS002", "Fathima Nasrin", "2", listOf(adminUid), true, now, now),
+            Student("st_03", instId, "dept_cs", "Computer Science", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "2025-28 Batch A", "2026-27", "DAC25CS003", "Vishnu Prasad", "3", listOf(adminUid), true, now, now),
+            Student("st_04", instId, "dept_cs", "Computer Science", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "2025-28 Batch A", "2026-27", "DAC25CS004", "Sneha Krishnan", "4", listOf(adminUid), true, now, now),
+            Student("st_05", instId, "dept_comm", "Commerce", "course_bcom", "BCom Finance", "batch_com_s3", "2025-28 Batch A", "2026-27", "DAC25CM001", "Muhammed Rafi", "1", listOf(adminUid), true, now, now),
+            Student("st_06", instId, "dept_comm", "Commerce", "course_bcom", "BCom Finance", "batch_com_s3", "2025-28 Batch A", "2026-27", "DAC25CM002", "Aswathy Raj", "2", listOf(adminUid), true, now, now),
+            Student("st_07", instId, "dept_eng", "English", "course_ba_eng", "BA English Literature", "batch_eng_s3", "2025-28 Batch A", "2026-27", "DAC25EN001", "Nandana Nair", "1", listOf(adminUid), true, now, now),
+            Student("st_08", instId, "dept_eng", "English", "course_ba_eng", "BA English Literature", "batch_eng_s3", "2025-28 Batch A", "2026-27", "DAC25EN002", "Joel Thomas", "2", listOf(adminUid), true, now, now),
         )
-        students.forEach { st ->
-            db.collection("students").document(st.id).set(
-                mapOf(
-                    "institutionId" to instId, "departmentId" to st.deptId, "departmentName" to st.deptName,
-                    "courseId" to st.courseId, "courseName" to st.courseName,
-                    "batchId" to st.batchId, "batchName" to "2025-28 Batch A", "academicYear" to "2026-27",
-                    "studentCode" to st.code, "name" to st.name, "rollNumber" to st.roll,
-                    "assignedTeacherUids" to listOf(adminUid), "active" to true,
-                    "createdAt" to ts, "updatedAt" to ts,
-                )
-            ).await()
-        }
+        dao.upsertStudents(students.map { it.toEntity() })
+        students.forEach { queueIfNeeded("students", "UPSERT", it.toJson().toString()) }
 
-        // 7. Examinations (varying max marks 20, 25, 50, 100 to showcase percentage normalization)
+        // 7. Examinations (varying max marks 20, 25, 50, 100)
         data class ExamSeed(
             val id: String, val deptId: String, val courseId: String, val courseName: String,
             val batchId: String, val subjId: String, val subjName: String,
             val name: String, val type: ExamType, val date: String, val max: Double, val pass: Double,
-            val scores: List<Pair<String, Double>>
+            val scores: List<Pair<String, Double>>,
         )
-        val exams = listOf(
+        val examSeeds = listOf(
             ExamSeed("ex_ds_oct", "dept_cs", "course_bsc_cs", "BSc Computer Science", "batch_cs_s3", "subj_ds", "Data Structures",
                 "October Monthly Test", ExamType.MONTHLY_TEST, "2026-10-18", 25.0, 10.0,
                 listOf("st_01" to 21.5, "st_02" to 23.0, "st_03" to 8.5, "st_04" to 19.0)),
@@ -154,47 +131,52 @@ object SampleDataSeeder {
         )
 
         val stMap = students.associateBy { it.id }
-        val wb = db.batch()
-        exams.forEach { ex ->
-            wb.set(
-                db.collection("examinations").document(ex.id),
-                mapOf(
-                    "institutionId" to instId, "departmentId" to ex.deptId, "courseId" to ex.courseId,
-                    "courseName" to ex.courseName, "batchId" to ex.batchId, "batchName" to "2025-28 Batch A",
-                    "subjectId" to ex.subjId, "subjectName" to ex.subjName, "academicYear" to "2026-27",
-                    "name" to ex.name, "examType" to ex.type.name, "examDate" to ex.date,
-                    "maxMarks" to ex.max, "passMarks" to ex.pass, "allowNegative" to false,
-                    "status" to ExamStatus.SUBMITTED.name,
-                    "enteredCount" to ex.scores.size.toLong(),
-                    "totalStudents" to ex.scores.size.toLong(),
-                    "createdByUid" to adminUid, "createdByName" to adminName.take(120),
-                    "authorizedTeacherUids" to listOf(adminUid),
-                    "createdAt" to ts, "updatedAt" to ts,
-                )
+        val examEntities = mutableListOf<Examination>()
+        val markEntities = mutableListOf<Mark>()
+
+        examSeeds.forEach { ex ->
+            val exam = Examination(
+                id = ex.id, institutionId = instId, departmentId = ex.deptId,
+                courseId = ex.courseId, courseName = ex.courseName,
+                batchId = ex.batchId, batchName = "2025-28 Batch A",
+                subjectId = ex.subjId, subjectName = ex.subjName, academicYear = "2026-27",
+                name = ex.name, examType = ex.type.name, examDate = ex.date,
+                maxMarks = ex.max, passMarks = ex.pass, allowNegative = false,
+                status = ExamStatus.SUBMITTED.name,
+                enteredCount = ex.scores.size.toLong(), totalStudents = ex.scores.size.toLong(),
+                createdByUid = adminUid, createdByName = adminName.take(120),
+                authorizedTeacherUids = listOf(adminUid),
+                createdAtMs = now, updatedAtMs = now,
             )
+            examEntities += exam
+            queueIfNeeded("examinations", "UPSERT", exam.toJson().toString())
+
             ex.scores.forEach { (stId, score) ->
                 val st = stMap[stId] ?: return@forEach
                 val pct = AnalyticsEngine.computeNormalizedPercentage(score, ex.max)
                 val status = if (score >= ex.pass) MarkStatus.PASS.name else MarkStatus.FAIL.name
-                wb.set(
-                    db.collection("marks").document("${ex.id}_$stId"),
-                    mapOf(
-                        "institutionId" to instId, "departmentId" to ex.deptId, "courseId" to ex.courseId,
-                        "batchId" to ex.batchId, "subjectId" to ex.subjId, "subjectName" to ex.subjName,
-                        "academicYear" to "2026-27", "examId" to ex.id, "examName" to ex.name,
-                        "examDate" to ex.date, "examType" to ex.type.name, "examLocked" to false,
-                        "studentId" to stId, "studentCode" to st.code, "studentName" to st.name,
-                        "marksObtained" to score, "maxMarks" to ex.max, "passMarks" to ex.pass,
-                        "allowNegative" to false, "percentage" to pct, "status" to status,
-                        "absent" to false, "incomplete" to false, "remarks" to "Sample record",
-                        "enteredByUid" to adminUid, "enteredByName" to adminName.take(120),
-                        "authorizedTeacherUids" to listOf(adminUid),
-                        "createdAt" to ts, "updatedAt" to ts,
-                    )
+                val mark = Mark(
+                    id = "${ex.id}_$stId", institutionId = instId, departmentId = ex.deptId,
+                    courseId = ex.courseId, batchId = ex.batchId,
+                    subjectId = ex.subjId, subjectName = ex.subjName, academicYear = "2026-27",
+                    examId = ex.id, examName = ex.name, examDate = ex.date, examType = ex.type.name,
+                    examLocked = false, studentId = stId, studentCode = st.studentCode, studentName = st.name,
+                    marksObtained = score, maxMarks = ex.max, passMarks = ex.pass, allowNegative = false,
+                    percentage = pct, status = status, absent = false, incomplete = false,
+                    remarks = "Sample record", enteredByUid = adminUid, enteredByName = adminName.take(120),
+                    authorizedTeacherUids = listOf(adminUid),
+                    createdAtMs = now, updatedAtMs = now,
+                )
+                markEntities += mark
+                queueIfNeeded(
+                    "marks",
+                    "UPSERT",
+                    markSavePayload(ex.id, stId, score, false, false, "Sample record").toString(),
                 )
             }
         }
-        wb.commit().await()
+        dao.upsertExaminations(examEntities.map { it.toEntity() })
+        dao.upsertMarks(markEntities.map { it.toEntity() })
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e

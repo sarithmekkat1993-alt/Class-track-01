@@ -1,12 +1,14 @@
 package com.example.data.repository
 
 import android.content.Context
-import com.example.R
 import com.example.data.analytics.AnalyticsEngine
-import com.example.data.firebase.OperationType
-import com.example.data.firebase.handleFirestoreError
+import com.example.data.local.AppConfigEntity
+import com.example.data.local.ClassTrackDao
+import com.example.data.local.ClassTrackDatabase
+import com.example.data.local.InstitutionEntity
+import com.example.data.local.PendingSyncOpEntity
+import com.example.data.local.toEntity
 import com.example.data.model.AcademicYear
-import com.example.data.model.BOOTSTRAPPED_ADMIN_EMAIL
 import com.example.data.model.Batch
 import com.example.data.model.Course
 import com.example.data.model.DEFAULT_INSTITUTION_ID
@@ -14,189 +16,497 @@ import com.example.data.model.Department
 import com.example.data.model.ExamStatus
 import com.example.data.model.ExamType
 import com.example.data.model.Examination
-import com.example.data.model.Institution
 import com.example.data.model.Mark
 import com.example.data.model.MarkAuditLog
 import com.example.data.model.MarkStatus
+import com.example.data.model.ServerConfig
 import com.example.data.model.Student
 import com.example.data.model.Subject
 import com.example.data.model.TeacherAssignment
 import com.example.data.model.UserProfile
 import com.example.data.model.UserRole
 import com.example.data.model.UserStatus
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.FirebaseFirestoreSettings
-import com.google.firebase.firestore.PersistentCacheSettings
-import com.google.firebase.firestore.snapshots
+import com.example.data.network.LocalLanApiClient
+import com.example.data.network.LocalLanApiClient.Companion.markSavePayload
+import com.example.data.network.LocalLanApiClient.Companion.toAdminUpdateJson
+import com.example.data.network.LocalLanApiClient.Companion.toJson
+import com.example.data.network.LocalLanApiClient.Companion.toSelfUpdateJson
+import com.example.data.network.ServerHealth
+import com.example.data.security.PasswordHasher
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
+enum class SaveOutcome { SAVED_LOCAL, SAVED_AND_SYNCED, OFFLINE_PENDING }
+
+data class SyncReport(
+    val pushedCount: Int,
+    val pulled: Boolean,
+    val rejectedErrors: List<String> = emptyList(),
+    val approved: Boolean = true,
+)
+
+/**
+ * Local-first repository backed by on-device Room SQLite + optional self-hosted
+ * College Local VPN / LAN Node.js server via OkHttp REST sync.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
 class ClassTrackRepository(
-    val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth,
+    val dao: ClassTrackDao,
+    private val api: LocalLanApiClient = LocalLanApiClient(),
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        ).also { firestore ->
-            try {
-                firestore.firestoreSettings = FirebaseFirestoreSettings.Builder()
-                    .setLocalCacheSettings(
-                        PersistentCacheSettings.newBuilder()
-                            .setSizeBytes(100L * 1024L * 1024L)
-                            .build()
-                    )
-                    .build()
-            } catch (_: Exception) {
-                // Already initialized with settings
-            }
-        }
-    )
+    constructor(context: Context) : this(ClassTrackDatabase.getInstance(context).dao())
 
-    private fun requireUid(): String =
-        auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+    private fun newId(prefix: String): String =
+        "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(14)}"
 
-    private fun isBootstrappedAdmin(): Boolean {
-        val u = auth.currentUser ?: return false
-        return u.email.equals(BOOTSTRAPPED_ADMIN_EMAIL, ignoreCase = true) && u.isEmailVerified
+    private suspend fun currentConfig(): AppConfigEntity = dao.getConfig() ?: AppConfigEntity()
+
+    private suspend fun saveConfig(config: AppConfigEntity) {
+        dao.saveConfig(config.copy(id = 1))
     }
 
-    private fun <T> Flow<T>.logAndRethrow(uid: String, op: OperationType, path: String): Flow<T> =
-        this.catch { error ->
-            val fsError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsError == null && error is CancellationException) throw error
-            val toLog = fsError ?: (error as? Exception)
-            if (toLog != null && auth.currentUser?.uid == uid) {
-                handleFirestoreError(toLog, op, path)
-            }
-            throw error
+    // ---------------- Config & Session Observations ----------------
+
+    fun observeConfig(): Flow<ServerConfig> =
+        dao.observeConfig().map { (it ?: AppConfigEntity()).toModel() }
+
+    fun observePendingCount(): Flow<Int> =
+        dao.observePendingOps().map { it.size }
+
+    fun observeHasAnyUsers(): Flow<Boolean> =
+        dao.observeUsers().map { it.isNotEmpty() }
+
+    fun observeActiveProfile(): Flow<UserProfile?> =
+        observeConfig().flatMapLatest { cfg ->
+            if (cfg.activeSessionUid.isBlank()) flowOf(null)
+            else dao.observeUser(cfg.activeSessionUid).map { it?.toModel() }
         }
 
-    private fun est() = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+    // ---------------- Server Config & Connectivity ----------------
 
-    // ---------------- User Profile ----------------
-
-    fun observeMyProfile(uid: String): Flow<UserProfile?> = flow {
-        val path = "users/$uid"
-        emitAll(
-            db.collection("users").document(uid)
-                .snapshots()
-                .map { snap -> if (snap.exists()) snap.toObject(UserProfile::class.java, est()) else null }
-                .logAndRethrow(uid, OperationType.GET, path)
-        )
+    suspend fun saveServerUrl(rawUrl: String): Result<String> = try {
+        val clean = rawUrl.trim().trimEnd('/')
+        if (clean.isNotBlank() && !clean.startsWith("http://") && !clean.startsWith("https://")) {
+            return Result.failure(IllegalArgumentException("Server URL must start with http:// or https://"))
+        }
+        val cfg = currentConfig()
+        saveConfig(cfg.copy(serverUrl = clean, authToken = if (clean != cfg.serverUrl) "" else cfg.authToken))
+        Result.success(clean)
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
-    suspend fun createOrBootstrapProfile(
-        uid: String,
+    suspend fun testServer(serverUrl: String): Result<ServerHealth> =
+        api.checkHealth(serverUrl)
+
+    suspend fun updateDeviceLanguage(language: String) {
+        val lang = if (language == "ml") "ml" else "en"
+        val cfg = currentConfig()
+        saveConfig(cfg.copy(language = lang))
+    }
+
+    // ---------------- Local & VPN Authentication ----------------
+
+    suspend fun setupFirstAdmin(
         name: String,
         email: String,
         phone: String,
-        departmentId: String = "",
-        departmentName: String = "",
-        language: String = "en",
-    ): Result<Unit> {
-        val path = "users/$uid"
-        return try {
-            requireUid()
-            val admin = isBootstrappedAdmin()
-            val cleanName = name.trim().ifBlank { email.substringBefore("@") }.take(120)
-            val payload = mapOf(
-                "uid" to uid,
-                "name" to cleanName,
-                "email" to email.trim().take(160),
-                "phone" to phone.trim().take(24),
-                "role" to if (admin) UserRole.ADMIN.name else UserRole.TEACHER.name,
-                "status" to if (admin) UserStatus.APPROVED.name else UserStatus.PENDING.name,
-                "institutionId" to DEFAULT_INSTITUTION_ID,
-                "departmentId" to departmentId.take(128),
-                "departmentName" to departmentName.take(120),
-                "language" to if (language == "ml") "ml" else "en",
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            db.collection("users").document(uid).set(payload).await()
-            if (admin) {
-                ensureDefaultInstitution(uid)
+        password: String,
+    ): Result<UserProfile> = try {
+        val cleanName = name.trim().take(120)
+        val cleanEmail = email.trim().lowercase().take(160)
+        val cleanPhone = phone.trim().take(24)
+        require(cleanName.length >= 2) { "Enter a valid full name." }
+        require(cleanEmail.contains("@")) { "Enter a valid email address." }
+        require(password.length >= 6) { "Password must be at least 6 characters." }
+
+        val cfg = currentConfig()
+        if (cfg.serverUrl.isNotBlank()) {
+            val session = api.setupAdmin(cfg.serverUrl, cleanName, cleanEmail, cleanPhone, password, cfg.language)
+                .getOrThrow()
+            dao.upsertUser(session.user.toEntity())
+            ensureDefaultInstitutionLocal(session.user.uid)
+            saveConfig(cfg.copy(activeSessionUid = session.user.uid, authToken = session.token, lastSyncMs = System.currentTimeMillis()))
+            pullSnapshotIntoRoom(cfg.serverUrl, session.token)
+            Result.success(session.user)
+        } else {
+            if (dao.getUserCount() > 0) {
+                return Result.failure(IllegalStateException("Admin account already exists on this device. Please sign in."))
             }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
+            val now = System.currentTimeMillis()
+            val uid = newId("usr_admin")
+            val hash = withContext(Dispatchers.Default) { PasswordHasher.hash(password) }
+            val admin = UserProfile(
+                id = uid, uid = uid, name = cleanName, email = cleanEmail, phone = cleanPhone,
+                role = UserRole.ADMIN.name, status = UserStatus.APPROVED.name,
+                institutionId = DEFAULT_INSTITUTION_ID, language = cfg.language,
+                passwordHash = hash, createdAtMs = now, updatedAtMs = now,
+            )
+            dao.upsertUser(admin.toEntity())
+            ensureDefaultInstitutionLocal(uid)
+            saveConfig(cfg.copy(activeSessionUid = uid, authToken = ""))
+            Result.success(admin)
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
-    private suspend fun ensureDefaultInstitution(ownerUid: String) {
-        val ref = db.collection("institutions").document(DEFAULT_INSTITUTION_ID)
-        val snap = ref.get().await()
-        if (!snap.exists()) {
-            ref.set(
-                mapOf(
-                    "name" to "Dr. Ambedkar College, Pattambi",
-                    "code" to "DAC-PTB",
-                    "location" to "Pattambi, Palakkad, Kerala, India",
-                    "ownerUid" to ownerUid,
-                    "active" to true,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
+    suspend fun registerTeacher(
+        name: String,
+        email: String,
+        phone: String,
+        password: String,
+    ): Result<UserProfile> = try {
+        val cleanName = name.trim().take(120)
+        val cleanEmail = email.trim().lowercase().take(160)
+        val cleanPhone = phone.trim().take(24)
+        require(cleanName.length >= 2) { "Enter a valid full name." }
+        require(cleanEmail.contains("@")) { "Enter a valid email address." }
+        require(password.length >= 6) { "Password must be at least 6 characters." }
+
+        val cfg = currentConfig()
+        if (cfg.serverUrl.isNotBlank()) {
+            val session = api.registerTeacher(cfg.serverUrl, cleanName, cleanEmail, cleanPhone, password, cfg.language)
+                .getOrThrow()
+            dao.upsertUser(session.user.toEntity())
+            saveConfig(cfg.copy(activeSessionUid = session.user.uid, authToken = session.token))
+            Result.success(session.user)
+        } else {
+            val existing = dao.getUserByEmail(cleanEmail)
+            if (existing != null) {
+                return Result.failure(IllegalStateException("An account with this email already exists."))
+            }
+            val now = System.currentTimeMillis()
+            val uid = newId("usr")
+            val hash = withContext(Dispatchers.Default) { PasswordHasher.hash(password) }
+            // Always TEACHER + PENDING — never self-escalate role
+            val teacher = UserProfile(
+                id = uid, uid = uid, name = cleanName, email = cleanEmail, phone = cleanPhone,
+                role = UserRole.TEACHER.name, status = UserStatus.PENDING.name,
+                institutionId = DEFAULT_INSTITUTION_ID, language = cfg.language,
+                passwordHash = hash, createdAtMs = now, updatedAtMs = now,
+            )
+            dao.upsertUser(teacher.toEntity())
+            saveConfig(cfg.copy(activeSessionUid = uid, authToken = ""))
+            Result.success(teacher)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    suspend fun login(email: String, password: String): Result<UserProfile> = try {
+        val cleanEmail = email.trim().lowercase()
+        require(cleanEmail.contains("@")) { "Enter a valid email address." }
+        require(password.isNotEmpty()) { "Enter your password." }
+
+        val cfg = currentConfig()
+        if (cfg.serverUrl.isNotBlank()) {
+            val remote = api.login(cfg.serverUrl, cleanEmail, password)
+            if (remote.isSuccess) {
+                val session = remote.getOrThrow()
+                val existingLocal = dao.getUserByUid(session.user.uid)
+                val cachedHash = withContext(Dispatchers.Default) {
+                    existingLocal?.passwordHash?.takeIf { it.isNotBlank() } ?: PasswordHasher.hash(password)
+                }
+                val saved = session.user.copy(passwordHash = cachedHash)
+                dao.upsertUser(saved.toEntity())
+                saveConfig(cfg.copy(activeSessionUid = saved.uid, authToken = session.token, lastSyncMs = System.currentTimeMillis()))
+                if (saved.approvedMember) {
+                    pullSnapshotIntoRoom(cfg.serverUrl, session.token)
+                }
+                return Result.success(saved)
+            }
+            // If offline/unreachable on VPN, allow cached local login if matching PBKDF2 hash exists
+            val err = remote.exceptionOrNull()
+            if (err is com.example.data.network.LocalApiException && err.statusCode in 400..499) {
+                return Result.failure(err)
+            }
+        }
+
+        val local = dao.getUserByEmail(cleanEmail)
+            ?: return Result.failure(IllegalArgumentException("No account found for $cleanEmail."))
+        val valid = withContext(Dispatchers.Default) {
+            PasswordHasher.verify(password, local.passwordHash)
+        }
+        if (!valid) {
+            return Result.failure(IllegalArgumentException("Invalid email or password."))
+        }
+        saveConfig(cfg.copy(activeSessionUid = local.uid))
+        Result.success(local.toModel())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    suspend fun signOut() {
+        val cfg = currentConfig()
+        saveConfig(cfg.copy(activeSessionUid = "", authToken = ""))
+    }
+
+    private suspend fun ensureDefaultInstitutionLocal(ownerUid: String) {
+        val now = System.currentTimeMillis()
+        dao.upsertInstitutions(
+            listOf(
+                InstitutionEntity(
+                    id = DEFAULT_INSTITUTION_ID,
+                    name = "Dr. Ambedkar College, Pattambi",
+                    code = "DAC-PTB",
+                    location = "Pattambi, Palakkad, Kerala, India",
+                    ownerUid = ownerUid,
+                    active = true,
+                    createdAtMs = now,
+                    updatedAtMs = now,
                 )
-            ).await()
+            )
+        )
+    }
+
+    // ---------------- Sync Engine ----------------
+
+    suspend fun syncNow(): Result<SyncReport> {
+        val cfg = currentConfig()
+        if (cfg.serverUrl.isBlank()) {
+            return Result.failure(IllegalStateException("Running in On-Device Local Mode. Configure a Local VPN Server URL to sync."))
+        }
+        if (cfg.authToken.isBlank()) {
+            return Result.failure(IllegalStateException("Sign in while connected to the Local VPN server to sync."))
+        }
+
+        var pushed = 0
+        var rejectedErrors: List<String> = emptyList()
+        val pending = dao.getPendingOps()
+        if (pending.isNotEmpty()) {
+            val pushRes = api.pushOperations(cfg.serverUrl, cfg.authToken, pending)
+            if (pushRes.isFailure) {
+                return Result.failure(pushRes.exceptionOrNull() ?: IllegalStateException("Sync push failed"))
+            }
+            val pr = pushRes.getOrThrow()
+            pushed = pr.appliedCount
+            rejectedErrors = pr.rejectedErrors
+            // Clear ops processed by server so queue stays accurate
+            dao.deletePendingOps(pending.map { it.opId })
+        }
+
+        val snapRes = pullSnapshotIntoRoom(cfg.serverUrl, cfg.authToken)
+        return snapRes.map { approved ->
+            saveConfig(cfg.copy(lastSyncMs = System.currentTimeMillis()))
+            SyncReport(pushedCount = pushed, pulled = approved, rejectedErrors = rejectedErrors, approved = approved)
         }
     }
 
-    suspend fun updateMyLanguage(uid: String, language: String): Result<Unit> {
-        val path = "users/$uid"
-        return try {
-            val current = requireUid()
-            check(current == uid)
-            val lang = if (language == "ml") "ml" else "en"
-            db.collection("users").document(uid).update(
-                mapOf("language" to lang, "updatedAt" to FieldValue.serverTimestamp())
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+    private suspend fun pullSnapshotIntoRoom(serverUrl: String, token: String): Result<Boolean> =
+        api.pullSnapshot(serverUrl, token).map { snap ->
+            val existingLocal = dao.getUserByUid(snap.user.uid)
+            dao.upsertUser(snap.user.copy(passwordHash = existingLocal?.passwordHash.orEmpty()).toEntity())
+            val d = snap.data
+            if (snap.approved && d != null) {
+                if (d.institutions.isNotEmpty()) {
+                    dao.upsertInstitutions(d.institutions.map {
+                        InstitutionEntity(it.id, it.name, it.code, it.location, it.ownerUid, it.active, it.createdAtMs, it.updatedAtMs)
+                    })
+                }
+                if (d.users.isNotEmpty()) {
+                    val preserved = d.users.map { remote ->
+                        val localHash = dao.getUserByUid(remote.uid)?.passwordHash.orEmpty()
+                        remote.copy(passwordHash = localHash).toEntity()
+                    }
+                    dao.upsertUsers(preserved)
+                }
+                if (d.departments.isNotEmpty()) dao.upsertDepartments(d.departments.map { it.toEntity() })
+                if (d.academicYears.isNotEmpty()) dao.upsertAcademicYears(d.academicYears.map { it.toEntity() })
+                if (d.courses.isNotEmpty()) dao.upsertCourses(d.courses.map { it.toEntity() })
+                if (d.batches.isNotEmpty()) dao.upsertBatches(d.batches.map { it.toEntity() })
+                if (d.subjects.isNotEmpty()) dao.upsertSubjects(d.subjects.map { it.toEntity() })
+                if (d.teacherAssignments.isNotEmpty()) dao.upsertAssignments(d.teacherAssignments.map { it.toEntity() })
+                if (d.students.isNotEmpty()) dao.upsertStudents(d.students.map { it.toEntity() })
+                if (d.examinations.isNotEmpty()) dao.upsertExaminations(d.examinations.map { it.toEntity() })
+                if (d.marks.isNotEmpty()) dao.upsertMarks(d.marks.map { it.toEntity() })
+                if (d.auditLogs.isNotEmpty()) dao.insertAuditLogs(d.auditLogs.map { it.toEntity() })
+            }
+            snap.approved
+        }
+
+    private suspend fun queueAndTryFlush(entity: String, action: String, payloadJson: String): SaveOutcome {
+        val cfg = currentConfig()
+        if (cfg.serverUrl.isBlank()) return SaveOutcome.SAVED_LOCAL
+        val op = PendingSyncOpEntity(entity = entity, action = action, payloadJson = payloadJson, createdAtMs = System.currentTimeMillis())
+        dao.enqueueOp(op)
+        if (cfg.authToken.isBlank()) return SaveOutcome.OFFLINE_PENDING
+        val pending = dao.getPendingOps()
+        val push = api.pushOperations(cfg.serverUrl, cfg.authToken, pending)
+        return if (push.isSuccess) {
+            dao.deletePendingOps(pending.map { it.opId })
+            saveConfig(cfg.copy(lastSyncMs = System.currentTimeMillis()))
+            SaveOutcome.SAVED_AND_SYNCED
+        } else {
+            SaveOutcome.OFFLINE_PENDING
         }
     }
 
-    suspend fun updateMyContact(uid: String, name: String, phone: String): Result<Unit> {
-        val path = "users/$uid"
-        return try {
-            val current = requireUid()
-            check(current == uid)
-            db.collection("users").document(uid).update(
-                mapOf(
-                    "name" to name.trim().take(120),
-                    "phone" to phone.trim().take(24),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+    suspend fun triggerServerBackup(): Result<String> {
+        val cfg = currentConfig()
+        if (cfg.serverUrl.isBlank() || cfg.authToken.isBlank()) {
+            return Result.failure(IllegalStateException("Connect to the Local VPN Server as Admin to create a server backup."))
         }
+        return api.triggerBackup(cfg.serverUrl, cfg.authToken)
+    }
+
+    suspend fun seedSampleData(adminUid: String, adminName: String): Result<SaveOutcome> {
+        val cfg = currentConfig()
+        val res = SampleDataSeeder.seedCollegeSampleData(
+            dao = dao,
+            adminUid = adminUid,
+            adminName = adminName,
+            enqueueForSync = cfg.serverUrl.isNotBlank(),
+        )
+        if (res.isFailure) return Result.failure(res.exceptionOrNull() ?: IllegalStateException("Seed failed"))
+        if (cfg.serverUrl.isBlank()) return Result.success(SaveOutcome.SAVED_LOCAL)
+        if (cfg.authToken.isBlank()) return Result.success(SaveOutcome.OFFLINE_PENDING)
+        val pending = dao.getPendingOps()
+        val push = api.pushOperations(cfg.serverUrl, cfg.authToken, pending)
+        return if (push.isSuccess) {
+            dao.deletePendingOps(pending.map { it.opId })
+            saveConfig(cfg.copy(lastSyncMs = System.currentTimeMillis()))
+            Result.success(SaveOutcome.SAVED_AND_SYNCED)
+        } else {
+            Result.success(SaveOutcome.OFFLINE_PENDING)
+        }
+    }
+
+    // ---------------- RBAC-Filtered Reactive Queries ----------------
+
+    fun observeUsers(profile: UserProfile): Flow<List<UserProfile>> =
+        dao.observeUsers().map { list ->
+            val models = list.map { it.toModel() }
+            when (profile.parsedRole) {
+                UserRole.ADMIN -> models
+                UserRole.HOD -> if (profile.departmentId.isBlank()) emptyList() else models.filter { it.departmentId == profile.departmentId || it.uid == profile.uid }
+                else -> listOf(profile)
+            }
+        }
+
+    fun observeDepartments(institutionId: String): Flow<List<Department>> =
+        dao.observeDepartments().map { list -> list.filter { it.institutionId == institutionId }.map { it.toModel() } }
+
+    fun observeAcademicYears(institutionId: String): Flow<List<AcademicYear>> =
+        dao.observeAcademicYears().map { list -> list.filter { it.institutionId == institutionId }.map { it.toModel() } }
+
+    fun observeCourses(profile: UserProfile): Flow<List<Course>> =
+        dao.observeCourses().map { list ->
+            list.map { it.toModel() }.filter { c ->
+                c.institutionId == profile.institutionId &&
+                    (profile.parsedRole != UserRole.HOD || profile.departmentId.isBlank() || c.departmentId == profile.departmentId)
+            }
+        }
+
+    fun observeBatches(profile: UserProfile): Flow<List<Batch>> =
+        dao.observeBatches().map { list ->
+            list.map { it.toModel() }.filter { b ->
+                b.institutionId == profile.institutionId &&
+                    (profile.parsedRole != UserRole.HOD || profile.departmentId.isBlank() || b.departmentId == profile.departmentId)
+            }
+        }
+
+    fun observeSubjects(profile: UserProfile): Flow<List<Subject>> =
+        dao.observeSubjects().map { list ->
+            list.map { it.toModel() }.filter { s ->
+                s.institutionId == profile.institutionId && when (profile.parsedRole) {
+                    UserRole.ADMIN, UserRole.VIEWER -> true
+                    UserRole.HOD -> profile.departmentId.isNotBlank() && s.departmentId == profile.departmentId
+                    UserRole.TEACHER -> s.assignedTeacherUids.contains(profile.uid)
+                }
+            }
+        }
+
+    fun observeTeacherAssignments(profile: UserProfile): Flow<List<TeacherAssignment>> =
+        dao.observeAssignments().map { list ->
+            list.map { it.toModel() }.filter { a ->
+                a.institutionId == profile.institutionId && when (profile.parsedRole) {
+                    UserRole.ADMIN -> true
+                    UserRole.HOD -> profile.departmentId.isNotBlank() && a.departmentId == profile.departmentId
+                    UserRole.TEACHER -> a.teacherUid == profile.uid
+                    UserRole.VIEWER -> false
+                }
+            }
+        }
+
+    fun observeStudents(profile: UserProfile): Flow<List<Student>> =
+        dao.observeStudents().map { list ->
+            list.map { it.toModel() }.filter { st ->
+                st.institutionId == profile.institutionId && when (profile.parsedRole) {
+                    UserRole.ADMIN, UserRole.VIEWER -> true
+                    UserRole.HOD -> profile.departmentId.isNotBlank() && st.departmentId == profile.departmentId
+                    UserRole.TEACHER -> st.assignedTeacherUids.contains(profile.uid)
+                }
+            }
+        }
+
+    fun observeExaminations(profile: UserProfile): Flow<List<Examination>> =
+        dao.observeExaminations().map { list ->
+            list.map { it.toModel() }.filter { ex ->
+                ex.institutionId == profile.institutionId && when (profile.parsedRole) {
+                    UserRole.ADMIN, UserRole.VIEWER -> true
+                    UserRole.HOD -> profile.departmentId.isNotBlank() && ex.departmentId == profile.departmentId
+                    UserRole.TEACHER -> ex.createdByUid == profile.uid || ex.authorizedTeacherUids.contains(profile.uid)
+                }
+            }
+        }
+
+    fun observeMarks(profile: UserProfile): Flow<List<Mark>> =
+        dao.observeMarks().map { list ->
+            list.map { it.toModel() }.filter { m ->
+                m.institutionId == profile.institutionId && when (profile.parsedRole) {
+                    UserRole.ADMIN, UserRole.VIEWER -> true
+                    UserRole.HOD -> profile.departmentId.isNotBlank() && m.departmentId == profile.departmentId
+                    UserRole.TEACHER -> m.enteredByUid == profile.uid || m.authorizedTeacherUids.contains(profile.uid)
+                }
+            }
+        }
+
+    fun observeAuditLogs(profile: UserProfile): Flow<List<MarkAuditLog>> =
+        dao.observeAuditLogs().map { list ->
+            list.map { it.toModel() }.filter { l ->
+                l.institutionId == profile.institutionId && when (profile.parsedRole) {
+                    UserRole.ADMIN -> true
+                    UserRole.HOD -> profile.departmentId.isNotBlank() && l.departmentId == profile.departmentId
+                    UserRole.TEACHER -> l.changedByUid == profile.uid
+                    UserRole.VIEWER -> false
+                }
+            }
+        }
+
+    // ---------------- Local-First Mutations ----------------
+
+    suspend fun updateMyLanguage(uid: String, language: String): Result<SaveOutcome> = try {
+        val lang = if (language == "ml") "ml" else "en"
+        saveConfig(currentConfig().copy(language = lang))
+        val user = dao.getUserByUid(uid)?.toModel() ?: return Result.success(SaveOutcome.SAVED_LOCAL)
+        val updated = user.copy(language = lang, updatedAtMs = System.currentTimeMillis())
+        dao.upsertUser(updated.toEntity())
+        Result.success(queueAndTryFlush("users", "UPDATE_SELF", updated.toSelfUpdateJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    suspend fun updateMyContact(uid: String, name: String, phone: String): Result<SaveOutcome> = try {
+        val user = dao.getUserByUid(uid)?.toModel() ?: return Result.failure(IllegalStateException("Account not found"))
+        val updated = user.copy(name = name.trim().take(120), phone = phone.trim().take(24), updatedAtMs = System.currentTimeMillis())
+        dao.upsertUser(updated.toEntity())
+        Result.success(queueAndTryFlush("users", "UPDATE_SELF", updated.toSelfUpdateJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     suspend fun adminUpdateUserRoleStatus(
@@ -205,64 +515,19 @@ class ClassTrackRepository(
         status: UserStatus,
         departmentId: String,
         departmentName: String,
-    ): Result<Unit> {
-        val path = "users/$targetUid"
-        return try {
-            requireUid()
-            db.collection("users").document(targetUid).update(
-                mapOf(
-                    "role" to role.name,
-                    "status" to status.name,
-                    "departmentId" to departmentId.take(128),
-                    "departmentName" to departmentName.take(120),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
-        }
-    }
-
-    fun observeUsers(profile: UserProfile): Flow<List<UserProfile>> = flow {
-        val uid = requireUid()
-        val base = db.collection("users")
-        val query = when (profile.parsedRole) {
-            UserRole.ADMIN -> base
-            UserRole.HOD -> if (profile.departmentId.isNotBlank()) base.whereEqualTo("departmentId", profile.departmentId) else {
-                emit(emptyList()); return@flow
-            }
-            else -> { emit(listOf(profile)); return@flow }
-        }
-        emitAll(
-            query.snapshots()
-                .map { snap -> snap.toObjects(UserProfile::class.java, est()).sortedBy { it.name } }
-                .logAndRethrow(uid, OperationType.LIST, "users")
+    ): Result<SaveOutcome> = try {
+        val user = dao.getUserByUid(targetUid)?.toModel() ?: return Result.failure(IllegalStateException("User not found"))
+        val updated = user.copy(
+            role = role.name,
+            status = status.name,
+            departmentId = departmentId.take(128),
+            departmentName = departmentName.take(120),
+            updatedAtMs = System.currentTimeMillis(),
         )
-    }
-
-    // ---------------- Institutions, Departments, Years ----------------
-
-    fun observeInstitution(institutionId: String): Flow<Institution?> = flow {
-        val uid = requireUid()
-        val path = "institutions/$institutionId"
-        emitAll(
-            db.collection("institutions").document(institutionId).snapshots()
-                .map { snap -> if (snap.exists()) snap.toObject(Institution::class.java, est()) else null }
-                .logAndRethrow(uid, OperationType.GET, path)
-        )
-    }
-
-    fun observeDepartments(institutionId: String): Flow<List<Department>> = flow {
-        val uid = requireUid()
-        emitAll(
-            db.collection("departments").whereEqualTo("institutionId", institutionId).snapshots()
-                .map { snap -> snap.toObjects(Department::class.java, est()).sortedBy { it.name } }
-                .logAndRethrow(uid, OperationType.LIST, "departments")
-        )
+        dao.upsertUser(updated.toEntity())
+        Result.success(queueAndTryFlush("users", "ADMIN_UPDATE", updated.toAdminUpdateJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     suspend fun saveDepartment(
@@ -273,183 +538,59 @@ class ClassTrackRepository(
         hodUid: String = "",
         hodName: String = "",
         active: Boolean = true,
-    ): Result<String> {
-        val docRef = if (id.isNullOrBlank()) db.collection("departments").document() else db.collection("departments").document(id)
-        return try {
-            requireUid()
-            if (id.isNullOrBlank()) {
-                docRef.set(
-                    mapOf(
-                        "institutionId" to institutionId,
-                        "name" to name.trim().take(120),
-                        "code" to code.trim().uppercase().take(24),
-                        "hodUid" to hodUid.take(128),
-                        "hodName" to hodName.take(120),
-                        "active" to active,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            } else {
-                docRef.update(
-                    mapOf(
-                        "name" to name.trim().take(120),
-                        "code" to code.trim().uppercase().take(24),
-                        "hodUid" to hodUid.take(128),
-                        "hodName" to hodName.take(120),
-                        "active" to active,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            }
-            Result.success(docRef.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docRef.path)
-            Result.failure(e)
-        }
-    }
-
-    fun observeAcademicYears(institutionId: String): Flow<List<AcademicYear>> = flow {
-        val uid = requireUid()
-        emitAll(
-            db.collection("academic_years").whereEqualTo("institutionId", institutionId).snapshots()
-                .map { snap -> snap.toObjects(AcademicYear::class.java, est()).sortedByDescending { it.label } }
-                .logAndRethrow(uid, OperationType.LIST, "academic_years")
+    ): Result<SaveOutcome> = try {
+        val now = System.currentTimeMillis()
+        val dept = Department(
+            id = if (id.isNullOrBlank()) newId("dept") else id,
+            institutionId = institutionId,
+            name = name.trim().take(120),
+            code = code.trim().uppercase().take(24),
+            hodUid = hodUid.take(128),
+            hodName = hodName.take(120),
+            active = active,
+            createdAtMs = now,
+            updatedAtMs = now,
         )
+        dao.upsertDepartment(dept.toEntity())
+        Result.success(queueAndTryFlush("departments", "UPSERT", dept.toJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
-    suspend fun addAcademicYear(institutionId: String, label: String): Result<String> {
-        val docRef = db.collection("academic_years").document()
-        return try {
-            requireUid()
-            docRef.set(
-                mapOf(
-                    "institutionId" to institutionId,
-                    "label" to label.trim().take(32),
-                    "active" to true,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
-            Result.success(docRef.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
-            Result.failure(e)
-        }
+    suspend fun addAcademicYear(institutionId: String, label: String): Result<SaveOutcome> = try {
+        val now = System.currentTimeMillis()
+        val year = AcademicYear(newId("ay"), institutionId, label.trim().take(32), true, now, now)
+        dao.upsertAcademicYear(year.toEntity())
+        Result.success(queueAndTryFlush("academic_years", "UPSERT", year.toJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
-    // ---------------- Courses, Batches, Subjects ----------------
-
-    fun observeCourses(profile: UserProfile): Flow<List<Course>> = flow {
-        val uid = requireUid()
-        val base = db.collection("courses").whereEqualTo("institutionId", profile.institutionId)
-        val q = if (profile.parsedRole == UserRole.HOD && profile.departmentId.isNotBlank()) {
-            base.whereEqualTo("departmentId", profile.departmentId)
-        } else base
-        emitAll(
-            q.snapshots()
-                .map { snap -> snap.toObjects(Course::class.java, est()).sortedBy { it.name } }
-                .logAndRethrow(uid, OperationType.LIST, "courses")
+    suspend fun addCourse(institutionId: String, department: Department, name: String, code: String, durationYears: Long): Result<SaveOutcome> = try {
+        val now = System.currentTimeMillis()
+        val course = Course(
+            id = newId("course"), institutionId = institutionId,
+            departmentId = department.id, departmentName = department.name.take(120),
+            name = name.trim().take(140), code = code.trim().uppercase().take(24),
+            durationYears = durationYears.coerceIn(1L, 6L), active = true, createdAtMs = now, updatedAtMs = now,
         )
+        dao.upsertCourse(course.toEntity())
+        Result.success(queueAndTryFlush("courses", "UPSERT", course.toJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
-    suspend fun addCourse(
-        institutionId: String,
-        department: Department,
-        name: String,
-        code: String,
-        durationYears: Long,
-    ): Result<String> {
-        val docRef = db.collection("courses").document()
-        return try {
-            requireUid()
-            docRef.set(
-                mapOf(
-                    "institutionId" to institutionId,
-                    "departmentId" to department.id,
-                    "departmentName" to department.name.take(120),
-                    "name" to name.trim().take(140),
-                    "code" to code.trim().uppercase().take(24),
-                    "durationYears" to durationYears.coerceIn(1L, 6L),
-                    "active" to true,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
-            Result.success(docRef.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
-            Result.failure(e)
-        }
-    }
-
-    fun observeBatches(profile: UserProfile): Flow<List<Batch>> = flow {
-        val uid = requireUid()
-        val base = db.collection("batches").whereEqualTo("institutionId", profile.institutionId)
-        val q = if (profile.parsedRole == UserRole.HOD && profile.departmentId.isNotBlank()) {
-            base.whereEqualTo("departmentId", profile.departmentId)
-        } else base
-        emitAll(
-            q.snapshots()
-                .map { snap -> snap.toObjects(Batch::class.java, est()).sortedBy { it.name } }
-                .logAndRethrow(uid, OperationType.LIST, "batches")
+    suspend fun addBatch(institutionId: String, course: Course, academicYear: String, name: String, semester: String): Result<SaveOutcome> = try {
+        val now = System.currentTimeMillis()
+        val batch = Batch(
+            id = newId("batch"), institutionId = institutionId, departmentId = course.departmentId,
+            courseId = course.id, courseName = course.name.take(140), academicYear = academicYear.trim().take(32),
+            name = name.trim().take(100), semester = semester.trim().take(32), active = true, createdAtMs = now, updatedAtMs = now,
         )
-    }
-
-    suspend fun addBatch(
-        institutionId: String,
-        course: Course,
-        academicYear: String,
-        name: String,
-        semester: String,
-    ): Result<String> {
-        val docRef = db.collection("batches").document()
-        return try {
-            requireUid()
-            docRef.set(
-                mapOf(
-                    "institutionId" to institutionId,
-                    "departmentId" to course.departmentId,
-                    "courseId" to course.id,
-                    "courseName" to course.name.take(140),
-                    "academicYear" to academicYear.trim().take(32),
-                    "name" to name.trim().take(100),
-                    "semester" to semester.trim().take(32),
-                    "active" to true,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
-            Result.success(docRef.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
-            Result.failure(e)
-        }
-    }
-
-    fun observeSubjects(profile: UserProfile): Flow<List<Subject>> = flow {
-        val uid = requireUid()
-        val base = db.collection("subjects").whereEqualTo("institutionId", profile.institutionId)
-        val q = when (profile.parsedRole) {
-            UserRole.ADMIN, UserRole.VIEWER -> base
-            UserRole.HOD -> if (profile.departmentId.isNotBlank()) base.whereEqualTo("departmentId", profile.departmentId) else {
-                emit(emptyList()); return@flow
-            }
-            UserRole.TEACHER -> base.whereArrayContains("assignedTeacherUids", uid)
-        }
-        emitAll(
-            q.snapshots()
-                .map { snap -> snap.toObjects(Subject::class.java, est()).sortedBy { it.name } }
-                .logAndRethrow(uid, OperationType.LIST, "subjects")
-        )
+        dao.upsertBatch(batch.toEntity())
+        Result.success(queueAndTryFlush("batches", "UPSERT", batch.toJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     suspend fun addSubject(
@@ -459,52 +600,18 @@ class ClassTrackRepository(
         code: String,
         semester: String,
         assignedTeacherUids: List<String> = emptyList(),
-    ): Result<String> {
-        val docRef = db.collection("subjects").document()
-        return try {
-            requireUid()
-            docRef.set(
-                mapOf(
-                    "institutionId" to institutionId,
-                    "departmentId" to course.departmentId,
-                    "courseId" to course.id,
-                    "courseName" to course.name.take(140),
-                    "name" to name.trim().take(140),
-                    "code" to code.trim().uppercase().take(24),
-                    "semester" to semester.trim().take(32),
-                    "assignedTeacherUids" to assignedTeacherUids.distinct().take(50),
-                    "active" to true,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
-            Result.success(docRef.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
-            Result.failure(e)
-        }
-    }
-
-    // ---------------- Teacher Assignments ----------------
-
-    fun observeTeacherAssignments(profile: UserProfile): Flow<List<TeacherAssignment>> = flow {
-        val uid = requireUid()
-        val base = db.collection("teacher_assignments").whereEqualTo("institutionId", profile.institutionId)
-        val q = when (profile.parsedRole) {
-            UserRole.ADMIN -> base
-            UserRole.HOD -> if (profile.departmentId.isNotBlank()) base.whereEqualTo("departmentId", profile.departmentId) else {
-                emit(emptyList()); return@flow
-            }
-            UserRole.TEACHER -> base.whereEqualTo("teacherUid", uid)
-            UserRole.VIEWER -> { emit(emptyList()); return@flow }
-        }
-        emitAll(
-            q.snapshots()
-                .map { snap -> snap.toObjects(TeacherAssignment::class.java, est()).sortedBy { it.subjectName } }
-                .logAndRethrow(uid, OperationType.LIST, "teacher_assignments")
+    ): Result<SaveOutcome> = try {
+        val now = System.currentTimeMillis()
+        val subj = Subject(
+            id = newId("subj"), institutionId = institutionId, departmentId = course.departmentId,
+            courseId = course.id, courseName = course.name.take(140), name = name.trim().take(140),
+            code = code.trim().uppercase().take(24), semester = semester.trim().take(32),
+            assignedTeacherUids = assignedTeacherUids.distinct().take(50), active = true, createdAtMs = now, updatedAtMs = now,
         )
+        dao.upsertSubject(subj.toEntity())
+        Result.success(queueAndTryFlush("subjects", "UPSERT", subj.toJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     suspend fun assignTeacherToSubjectAndBatch(
@@ -514,73 +621,36 @@ class ClassTrackRepository(
         batch: Batch,
         subject: Subject,
         batchStudents: List<Student>,
-    ): Result<String> {
-        val ref = db.collection("teacher_assignments").document()
-        return try {
-            requireUid()
-            db.runBatch { wb ->
-                wb.set(
-                    ref,
-                    mapOf(
-                        "institutionId" to institutionId,
-                        "departmentId" to course.departmentId,
-                        "teacherUid" to teacher.uid,
-                        "teacherName" to teacher.name.take(120),
-                        "courseId" to course.id,
-                        "courseName" to course.name.take(140),
-                        "batchId" to batch.id,
-                        "batchName" to batch.name.take(100),
-                        "subjectId" to subject.id,
-                        "subjectName" to subject.name.take(140),
-                        "academicYear" to batch.academicYear.take(32),
-                        "active" to true,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                )
-                wb.update(
-                    db.collection("subjects").document(subject.id),
-                    mapOf(
-                        "assignedTeacherUids" to FieldValue.arrayUnion(teacher.uid),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                )
-                batchStudents.filter { it.batchId == batch.id }.forEach { st ->
-                    wb.update(
-                        db.collection("students").document(st.id),
-                        mapOf(
-                            "assignedTeacherUids" to FieldValue.arrayUnion(teacher.uid),
-                            "updatedAt" to FieldValue.serverTimestamp(),
-                        )
-                    )
-                }
-            }.await()
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, ref.path)
-            Result.failure(e)
-        }
-    }
-
-    // ---------------- Students ----------------
-
-    fun observeStudents(profile: UserProfile): Flow<List<Student>> = flow {
-        val uid = requireUid()
-        val base = db.collection("students").whereEqualTo("institutionId", profile.institutionId)
-        val q = when (profile.parsedRole) {
-            UserRole.ADMIN, UserRole.VIEWER -> base
-            UserRole.HOD -> if (profile.departmentId.isNotBlank()) base.whereEqualTo("departmentId", profile.departmentId) else {
-                emit(emptyList()); return@flow
-            }
-            UserRole.TEACHER -> base.whereArrayContains("assignedTeacherUids", uid)
-        }
-        emitAll(
-            q.snapshots()
-                .map { snap -> snap.toObjects(Student::class.java, est()).sortedBy { it.studentCode } }
-                .logAndRethrow(uid, OperationType.LIST, "students")
+    ): Result<SaveOutcome> = try {
+        val now = System.currentTimeMillis()
+        val assign = TeacherAssignment(
+            id = newId("ta"), institutionId = institutionId, departmentId = course.departmentId,
+            teacherUid = teacher.uid, teacherName = teacher.name.take(120),
+            courseId = course.id, courseName = course.name.take(140),
+            batchId = batch.id, batchName = batch.name.take(100),
+            subjectId = subject.id, subjectName = subject.name.take(140),
+            academicYear = batch.academicYear.take(32), active = true, createdAtMs = now, updatedAtMs = now,
         )
+        dao.upsertAssignment(assign.toEntity())
+        val updatedSubj = subject.copy(
+            assignedTeacherUids = (subject.assignedTeacherUids + teacher.uid).distinct().take(50),
+            updatedAtMs = now,
+        )
+        dao.upsertSubject(updatedSubj.toEntity())
+        var outcome = queueAndTryFlush("teacher_assignments", "UPSERT", assign.toJson().toString())
+        queueAndTryFlush("subjects", "UPSERT", updatedSubj.toJson().toString())
+
+        batchStudents.filter { it.batchId == batch.id }.forEach { st ->
+            val updatedSt = st.copy(
+                assignedTeacherUids = (st.assignedTeacherUids + teacher.uid).distinct().take(50),
+                updatedAtMs = now,
+            )
+            dao.upsertStudent(updatedSt.toEntity())
+            outcome = queueAndTryFlush("students", "UPSERT", updatedSt.toJson().toString())
+        }
+        Result.success(outcome)
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     suspend fun saveStudent(
@@ -594,76 +664,21 @@ class ClassTrackRepository(
         rollNumber: String,
         assignedTeacherUids: List<String>,
         active: Boolean = true,
-    ): Result<String> {
-        val docRef = if (existingId.isNullOrBlank()) db.collection("students").document()
-        else db.collection("students").document(existingId)
-        return try {
-            requireUid()
-            if (existingId.isNullOrBlank()) {
-                docRef.set(
-                    mapOf(
-                        "institutionId" to institutionId,
-                        "departmentId" to department.id,
-                        "departmentName" to department.name.take(120),
-                        "courseId" to course.id,
-                        "courseName" to course.name.take(140),
-                        "batchId" to batch.id,
-                        "batchName" to batch.name.take(100),
-                        "academicYear" to batch.academicYear.take(32),
-                        "studentCode" to studentCode.trim().uppercase().take(40),
-                        "name" to name.trim().take(120),
-                        "rollNumber" to rollNumber.trim().take(20),
-                        "assignedTeacherUids" to assignedTeacherUids.distinct().take(50),
-                        "active" to active,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            } else {
-                docRef.update(
-                    mapOf(
-                        "departmentId" to department.id,
-                        "departmentName" to department.name.take(120),
-                        "courseId" to course.id,
-                        "courseName" to course.name.take(140),
-                        "batchId" to batch.id,
-                        "batchName" to batch.name.take(100),
-                        "academicYear" to batch.academicYear.take(32),
-                        "studentCode" to studentCode.trim().uppercase().take(40),
-                        "name" to name.trim().take(120),
-                        "rollNumber" to rollNumber.trim().take(20),
-                        "assignedTeacherUids" to assignedTeacherUids.distinct().take(50),
-                        "active" to active,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            }
-            Result.success(docRef.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docRef.path)
-            Result.failure(e)
-        }
-    }
-
-    // ---------------- Examinations ----------------
-
-    fun observeExaminations(profile: UserProfile): Flow<List<Examination>> = flow {
-        val uid = requireUid()
-        val base = db.collection("examinations").whereEqualTo("institutionId", profile.institutionId)
-        val q = when (profile.parsedRole) {
-            UserRole.ADMIN, UserRole.VIEWER -> base
-            UserRole.HOD -> if (profile.departmentId.isNotBlank()) base.whereEqualTo("departmentId", profile.departmentId) else {
-                emit(emptyList()); return@flow
-            }
-            UserRole.TEACHER -> base.whereArrayContains("authorizedTeacherUids", uid)
-        }
-        emitAll(
-            q.snapshots()
-                .map { snap -> snap.toObjects(Examination::class.java, est()).sortedByDescending { it.examDate } }
-                .logAndRethrow(uid, OperationType.LIST, "examinations")
+    ): Result<SaveOutcome> = try {
+        val now = System.currentTimeMillis()
+        val st = Student(
+            id = if (existingId.isNullOrBlank()) newId("st") else existingId,
+            institutionId = institutionId, departmentId = department.id, departmentName = department.name.take(120),
+            courseId = course.id, courseName = course.name.take(140),
+            batchId = batch.id, batchName = batch.name.take(100), academicYear = batch.academicYear.take(32),
+            studentCode = studentCode.trim().uppercase().take(40), name = name.trim().take(120),
+            rollNumber = rollNumber.trim().take(20), assignedTeacherUids = assignedTeacherUids.distinct().take(50),
+            active = active, createdAtMs = now, updatedAtMs = now,
         )
+        dao.upsertStudent(st.toEntity())
+        Result.success(queueAndTryFlush("students", "UPSERT", st.toJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     suspend fun createExamination(
@@ -678,106 +693,42 @@ class ClassTrackRepository(
         passMarks: Double,
         allowNegative: Boolean,
         totalStudents: Long,
-    ): Result<String> {
-        val docRef = db.collection("examinations").document()
-        return try {
-            val uid = requireUid()
-            require(maxMarks > 0 && maxMarks <= 1000) { "Max marks must be between 1 and 1000" }
-            require(passMarks >= 0 && passMarks <= maxMarks) { "Pass marks must be between 0 and max marks" }
-            val authUids = (subject.assignedTeacherUids + uid).distinct().take(50)
-            docRef.set(
-                mapOf(
-                    "institutionId" to profile.institutionId,
-                    "departmentId" to course.departmentId,
-                    "courseId" to course.id,
-                    "courseName" to course.name.take(140),
-                    "batchId" to batch.id,
-                    "batchName" to batch.name.take(100),
-                    "subjectId" to subject.id,
-                    "subjectName" to subject.name.take(140),
-                    "academicYear" to batch.academicYear.take(32),
-                    "name" to name.trim().take(140),
-                    "examType" to examType.name,
-                    "examDate" to examDate.trim().take(20),
-                    "maxMarks" to maxMarks,
-                    "passMarks" to passMarks,
-                    "allowNegative" to allowNegative,
-                    "status" to ExamStatus.DRAFT.name,
-                    "enteredCount" to 0L,
-                    "totalStudents" to totalStudents.coerceAtLeast(0L),
-                    "createdByUid" to uid,
-                    "createdByName" to profile.name.take(120),
-                    "authorizedTeacherUids" to authUids,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
-            Result.success(docRef.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun updateExamStatus(examId: String, status: ExamStatus, totalStudents: Long? = null): Result<Unit> {
-        val docRef = db.collection("examinations").document(examId)
-        return try {
-            requireUid()
-            val updates = mutableMapOf<String, Any>(
-                "status" to status.name,
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            if (totalStudents != null) updates["totalStudents"] = totalStudents
-            docRef.update(updates).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
-            Result.failure(e)
-        }
-    }
-
-    // ---------------- Marks & Immutable Audit Logs ----------------
-
-    fun observeMarks(profile: UserProfile): Flow<List<Mark>> = flow {
-        val uid = requireUid()
-        val base = db.collection("marks").whereEqualTo("institutionId", profile.institutionId)
-        val q = when (profile.parsedRole) {
-            UserRole.ADMIN, UserRole.VIEWER -> base
-            UserRole.HOD -> if (profile.departmentId.isNotBlank()) base.whereEqualTo("departmentId", profile.departmentId) else {
-                emit(emptyList()); return@flow
-            }
-            UserRole.TEACHER -> base.whereArrayContains("authorizedTeacherUids", uid)
-        }
-        emitAll(
-            q.snapshots()
-                .map { snap -> snap.toObjects(Mark::class.java, est()).sortedByDescending { it.examDate } }
-                .logAndRethrow(uid, OperationType.LIST, "marks")
+    ): Result<Pair<String, SaveOutcome>> = try {
+        require(maxMarks > 0 && maxMarks <= 1000) { "Max marks must be between 1 and 1000" }
+        require(passMarks >= 0 && passMarks <= maxMarks) { "Pass marks must be between 0 and max marks" }
+        val now = System.currentTimeMillis()
+        val examId = newId("ex")
+        val exam = Examination(
+            id = examId, institutionId = profile.institutionId, departmentId = course.departmentId,
+            courseId = course.id, courseName = course.name.take(140),
+            batchId = batch.id, batchName = batch.name.take(100),
+            subjectId = subject.id, subjectName = subject.name.take(140),
+            academicYear = batch.academicYear.take(32), name = name.trim().take(140),
+            examType = examType.name, examDate = examDate.trim().take(20),
+            maxMarks = maxMarks, passMarks = passMarks, allowNegative = allowNegative,
+            status = ExamStatus.DRAFT.name, enteredCount = 0L, totalStudents = totalStudents.coerceAtLeast(0L),
+            createdByUid = profile.uid, createdByName = profile.name.take(120),
+            authorizedTeacherUids = (subject.assignedTeacherUids + profile.uid).distinct().take(50),
+            createdAtMs = now, updatedAtMs = now,
         )
+        dao.upsertExamination(exam.toEntity())
+        val outcome = queueAndTryFlush("examinations", "UPSERT", exam.toJson().toString())
+        Result.success(examId to outcome)
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
-    fun observeAuditLogs(profile: UserProfile): Flow<List<MarkAuditLog>> = flow {
-        val uid = requireUid()
-        val base = db.collection("mark_audit_logs").whereEqualTo("institutionId", profile.institutionId)
-        val q = when (profile.parsedRole) {
-            UserRole.ADMIN -> base
-            UserRole.HOD -> if (profile.departmentId.isNotBlank()) base.whereEqualTo("departmentId", profile.departmentId) else {
-                emit(emptyList()); return@flow
-            }
-            UserRole.TEACHER -> base.whereEqualTo("changedByUid", uid)
-            UserRole.VIEWER -> { emit(emptyList()); return@flow }
-        }
-        emitAll(
-            q.snapshots()
-                .map { snap ->
-                    snap.toObjects(MarkAuditLog::class.java, est())
-                        .sortedByDescending { it.createdAt?.seconds ?: 0L }
-                }
-                .logAndRethrow(uid, OperationType.LIST, "mark_audit_logs")
+    suspend fun updateExamStatus(examId: String, status: ExamStatus, totalStudents: Long? = null): Result<SaveOutcome> = try {
+        val existing = dao.getExamination(examId)?.toModel() ?: return Result.failure(IllegalStateException("Exam not found"))
+        val updated = existing.copy(
+            status = status.name,
+            totalStudents = totalStudents ?: existing.totalStudents,
+            updatedAtMs = System.currentTimeMillis(),
         )
+        dao.upsertExamination(updated.toEntity())
+        Result.success(queueAndTryFlush("examinations", "UPSERT", updated.toJson().toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     suspend fun saveMarkWithAudit(
@@ -789,135 +740,85 @@ class ClassTrackRepository(
         absent: Boolean,
         incomplete: Boolean,
         remarks: String,
-        newEnteredCount: Long,
-        totalStudents: Long,
-    ): Result<Unit> {
-        val markDocId = "${exam.id}_${student.id}"
-        val markRef = db.collection("marks").document(markDocId)
-        val auditRef = db.collection("mark_audit_logs").document("log_${UUID.randomUUID().toString().replace("-", "").take(20)}")
-        val examRef = db.collection("examinations").document(exam.id)
-
-        return try {
-            val uid = requireUid()
-            val safeMarks = if (absent || incomplete) 0.0 else rawMarksObtained
-            if (!absent && !incomplete) {
-                require(safeMarks <= exam.maxMarks) { "Marks cannot exceed ${exam.maxMarks}" }
-                if (!exam.allowNegative) require(safeMarks >= 0.0) { "Negative marks are not allowed" }
-            }
-            val pct = if (absent || incomplete) 0.0 else AnalyticsEngine.computeNormalizedPercentage(safeMarks, exam.maxMarks)
-            val status = when {
-                absent -> MarkStatus.ABSENT
-                incomplete -> MarkStatus.INCOMPLETE
-                safeMarks >= exam.passMarks -> MarkStatus.PASS
-                else -> MarkStatus.FAIL
-            }
-            val prevMarkStr = existingMark?.let {
-                if (it.absent) "ABSENT" else if (it.incomplete) "INCOMPLETE" else AnalyticsEngine.formatMark(it.marksObtained)
-            } ?: "NONE"
-            val updatedMarkStr = when {
-                absent -> "ABSENT"
-                incomplete -> "INCOMPLETE"
-                else -> AnalyticsEngine.formatMark(safeMarks)
-            }
-            val prevStatusStr = existingMark?.status ?: "NONE"
-            val authUids = (exam.authorizedTeacherUids + uid).distinct().take(50)
-
-            db.runBatch { wb ->
-                if (existingMark == null) {
-                    wb.set(
-                        markRef,
-                        mapOf(
-                            "institutionId" to exam.institutionId,
-                            "departmentId" to exam.departmentId,
-                            "courseId" to exam.courseId,
-                            "batchId" to exam.batchId,
-                            "subjectId" to exam.subjectId,
-                            "subjectName" to exam.subjectName.take(140),
-                            "academicYear" to exam.academicYear.take(32),
-                            "examId" to exam.id,
-                            "examName" to exam.name.take(140),
-                            "examDate" to exam.examDate.take(20),
-                            "examType" to exam.examType,
-                            "examLocked" to (exam.parsedStatus == ExamStatus.LOCKED),
-                            "studentId" to student.id,
-                            "studentCode" to student.studentCode.take(40),
-                            "studentName" to student.name.take(120),
-                            "marksObtained" to safeMarks,
-                            "maxMarks" to exam.maxMarks,
-                            "passMarks" to exam.passMarks,
-                            "allowNegative" to exam.allowNegative,
-                            "percentage" to pct,
-                            "status" to status.name,
-                            "absent" to absent,
-                            "incomplete" to incomplete,
-                            "remarks" to remarks.trim().take(240),
-                            "enteredByUid" to uid,
-                            "enteredByName" to profile.name.take(120),
-                            "authorizedTeacherUids" to authUids,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp(),
-                        )
-                    )
-                } else {
-                    wb.update(
-                        markRef,
-                        mapOf(
-                            "marksObtained" to safeMarks,
-                            "maxMarks" to exam.maxMarks,
-                            "passMarks" to exam.passMarks,
-                            "percentage" to pct,
-                            "status" to status.name,
-                            "absent" to absent,
-                            "incomplete" to incomplete,
-                            "remarks" to remarks.trim().take(240),
-                            "enteredByUid" to uid,
-                            "enteredByName" to profile.name.take(120),
-                            "updatedAt" to FieldValue.serverTimestamp(),
-                        )
-                    )
-                }
-
-                // Append immutable audit trail
-                wb.set(
-                    auditRef,
-                    mapOf(
-                        "institutionId" to exam.institutionId,
-                        "departmentId" to exam.departmentId,
-                        "examId" to exam.id,
-                        "examName" to exam.name.take(140),
-                        "subjectId" to exam.subjectId,
-                        "subjectName" to exam.subjectName.take(140),
-                        "studentId" to student.id,
-                        "studentCode" to student.studentCode.take(40),
-                        "studentName" to student.name.take(120),
-                        "previousMark" to prevMarkStr,
-                        "updatedMark" to updatedMarkStr,
-                        "previousStatus" to prevStatusStr,
-                        "updatedStatus" to status.name,
-                        "changedByUid" to uid,
-                        "changedByName" to profile.name.take(120),
-                        "createdAt" to FieldValue.serverTimestamp(),
-                    )
-                )
-
-                // Update exam completion count
-                val nextStatus = if (exam.parsedStatus == ExamStatus.DRAFT) ExamStatus.IN_PROGRESS.name else exam.status
-                wb.update(
-                    examRef,
-                    mapOf(
-                        "enteredCount" to newEnteredCount.coerceAtLeast(0L),
-                        "totalStudents" to totalStudents.coerceAtLeast(0L),
-                        "status" to nextStatus,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                )
-            }.await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, markRef.path)
-            Result.failure(e)
+    ): Result<SaveOutcome> = try {
+        val isAdmin = profile.parsedRole == UserRole.ADMIN
+        val isAuthorizedTeacher = profile.parsedRole == UserRole.TEACHER &&
+            (exam.createdByUid == profile.uid || exam.authorizedTeacherUids.contains(profile.uid))
+        if (!isAdmin && !isAuthorizedTeacher) {
+            return Result.failure(SecurityException("Not authorized to enter marks for this examination."))
         }
+        if (exam.parsedStatus == ExamStatus.LOCKED && !isAdmin) {
+            return Result.failure(SecurityException("Examination is locked."))
+        }
+        val safeMarks = if (absent || incomplete) 0.0 else rawMarksObtained
+        if (!absent && !incomplete) {
+            require(safeMarks <= exam.maxMarks) { "Marks cannot exceed ${exam.maxMarks}" }
+            if (!exam.allowNegative) require(safeMarks >= 0.0) { "Negative marks are not allowed" }
+        }
+
+        val now = System.currentTimeMillis()
+        val markDocId = "${exam.id}_${student.id}"
+        val pct = if (absent || incomplete) 0.0 else AnalyticsEngine.computeNormalizedPercentage(safeMarks, exam.maxMarks)
+        val status = when {
+            absent -> MarkStatus.ABSENT
+            incomplete -> MarkStatus.INCOMPLETE
+            safeMarks >= exam.passMarks -> MarkStatus.PASS
+            else -> MarkStatus.FAIL
+        }
+        val prevMarkStr = existingMark?.let {
+            if (it.absent) "ABSENT" else if (it.incomplete) "INCOMPLETE" else AnalyticsEngine.formatMark(it.marksObtained)
+        } ?: "NONE"
+        val updatedMarkStr = when {
+            absent -> "ABSENT"
+            incomplete -> "INCOMPLETE"
+            else -> AnalyticsEngine.formatMark(safeMarks)
+        }
+        val authUids = (exam.authorizedTeacherUids + profile.uid).distinct().take(50)
+
+        val mark = Mark(
+            id = markDocId, institutionId = exam.institutionId, departmentId = exam.departmentId,
+            courseId = exam.courseId, batchId = exam.batchId,
+            subjectId = exam.subjectId, subjectName = exam.subjectName.take(140),
+            academicYear = exam.academicYear.take(32), examId = exam.id, examName = exam.name.take(140),
+            examDate = exam.examDate.take(20), examType = exam.examType,
+            examLocked = exam.parsedStatus == ExamStatus.LOCKED,
+            studentId = student.id, studentCode = student.studentCode.take(40), studentName = student.name.take(120),
+            marksObtained = safeMarks, maxMarks = exam.maxMarks, passMarks = exam.passMarks,
+            allowNegative = exam.allowNegative, percentage = pct, status = status.name,
+            absent = absent, incomplete = incomplete, remarks = remarks.trim().take(240),
+            enteredByUid = profile.uid, enteredByName = profile.name.take(120),
+            authorizedTeacherUids = authUids,
+            createdAtMs = existingMark?.createdAtMs ?: now, updatedAtMs = now,
+        )
+        dao.upsertMark(mark.toEntity())
+
+        // Append immutable audit trail
+        val audit = MarkAuditLog(
+            id = newId("log"), institutionId = exam.institutionId, departmentId = exam.departmentId,
+            examId = exam.id, examName = exam.name.take(140),
+            subjectId = exam.subjectId, subjectName = exam.subjectName.take(140),
+            studentId = student.id, studentCode = student.studentCode.take(40), studentName = student.name.take(120),
+            previousMark = prevMarkStr, updatedMark = updatedMarkStr,
+            previousStatus = existingMark?.status ?: "NONE", updatedStatus = status.name,
+            changedByUid = profile.uid, changedByName = profile.name.take(120),
+            createdAtMs = now,
+        )
+        dao.insertAuditLog(audit.toEntity())
+
+        // Recompute exam completion count accurately from Room
+        val enteredCount = dao.getMarksForExam(exam.id).size.toLong()
+        val batchActive = dao.getStudentsByBatch(exam.batchId).count { it.active }.toLong()
+        val updatedExam = exam.copy(
+            enteredCount = enteredCount,
+            totalStudents = maxOf(batchActive, enteredCount),
+            status = if (exam.parsedStatus == ExamStatus.DRAFT) ExamStatus.IN_PROGRESS.name else exam.status,
+            updatedAtMs = now,
+        )
+        dao.upsertExamination(updatedExam.toEntity())
+
+        val payload = markSavePayload(exam.id, student.id, safeMarks, absent, incomplete, remarks.trim().take(240))
+        Result.success(queueAndTryFlush("marks", "UPSERT", payload.toString()))
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 }

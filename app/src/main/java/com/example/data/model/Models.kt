@@ -1,13 +1,6 @@
 package com.example.data.model
 
-import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
-
 const val DEFAULT_INSTITUTION_ID = "dac_pattambi"
-const val BOOTSTRAPPED_ADMIN_EMAIL = "sarithmekkat1993@gmail.com"
 
 enum class UserRole {
     ADMIN, HOD, TEACHER, VIEWER;
@@ -70,23 +63,19 @@ sealed interface UiState<out T> {
     data class Error(val message: String) : UiState<Nothing>
 }
 
-@Keep
-@IgnoreExtraProperties
 data class Institution(
-    @DocumentId val id: String = "",
-    val name: String = "",
-    val code: String = "",
-    val location: String = "",
+    val id: String = DEFAULT_INSTITUTION_ID,
+    val name: String = "Dr. Ambedkar College, Pattambi",
+    val code: String = "DAC-PTB",
+    val location: String = "Pattambi, Palakkad, Kerala, India",
     val ownerUid: String = "",
     val active: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
-@Keep
-@IgnoreExtraProperties
 data class UserProfile(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val uid: String = "",
     val name: String = "",
     val email: String = "",
@@ -97,43 +86,38 @@ data class UserProfile(
     val departmentId: String = "",
     val departmentName: String = "",
     val language: String = "en",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val passwordHash: String = "",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 ) {
     val parsedRole: UserRole get() = UserRole.fromRaw(role)
     val parsedStatus: UserStatus get() = UserStatus.fromRaw(status)
     val approvedMember: Boolean get() = parsedStatus == UserStatus.APPROVED
 }
 
-@Keep
-@IgnoreExtraProperties
 data class Department(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val name: String = "",
     val code: String = "",
     val hodUid: String = "",
     val hodName: String = "",
     val active: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
-@Keep
-@IgnoreExtraProperties
 data class AcademicYear(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val label: String = "",
     val active: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
-@Keep
-@IgnoreExtraProperties
 data class Course(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val departmentId: String = "",
     val departmentName: String = "",
@@ -141,14 +125,12 @@ data class Course(
     val code: String = "",
     val durationYears: Long = 3L,
     val active: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
-@Keep
-@IgnoreExtraProperties
 data class Batch(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val departmentId: String = "",
     val courseId: String = "",
@@ -157,14 +139,12 @@ data class Batch(
     val name: String = "",
     val semester: String = "",
     val active: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
-@Keep
-@IgnoreExtraProperties
 data class Subject(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val departmentId: String = "",
     val courseId: String = "",
@@ -174,14 +154,12 @@ data class Subject(
     val semester: String = "",
     val assignedTeacherUids: List<String> = emptyList(),
     val active: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
-@Keep
-@IgnoreExtraProperties
 data class TeacherAssignment(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val departmentId: String = "",
     val teacherUid: String = "",
@@ -194,14 +172,12 @@ data class TeacherAssignment(
     val subjectName: String = "",
     val academicYear: String = "",
     val active: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
-@Keep
-@IgnoreExtraProperties
 data class Student(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val departmentId: String = "",
     val departmentName: String = "",
@@ -215,14 +191,12 @@ data class Student(
     val rollNumber: String = "",
     val assignedTeacherUids: List<String> = emptyList(),
     val active: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
-@Keep
-@IgnoreExtraProperties
 data class Examination(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val departmentId: String = "",
     val courseId: String = "",
@@ -244,8 +218,8 @@ data class Examination(
     val createdByUid: String = "",
     val createdByName: String = "",
     val authorizedTeacherUids: List<String> = emptyList(),
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 ) {
     val parsedType: ExamType get() = ExamType.fromRaw(examType)
     val parsedStatus: ExamStatus get() = ExamStatus.fromRaw(status)
@@ -253,10 +227,8 @@ data class Examination(
         get() = if (totalStudents <= 0L) 0f else (enteredCount.toFloat() / totalStudents.toFloat()).coerceIn(0f, 1f)
 }
 
-@Keep
-@IgnoreExtraProperties
 data class Mark(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val departmentId: String = "",
     val courseId: String = "",
@@ -284,16 +256,14 @@ data class Mark(
     val enteredByUid: String = "",
     val enteredByName: String = "",
     val authorizedTeacherUids: List<String> = emptyList(),
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 ) {
     val parsedStatus: MarkStatus get() = MarkStatus.fromRaw(status)
 }
 
-@Keep
-@IgnoreExtraProperties
 data class MarkAuditLog(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val institutionId: String = DEFAULT_INSTITUTION_ID,
     val departmentId: String = "",
     val examId: String = "",
@@ -309,5 +279,15 @@ data class MarkAuditLog(
     val updatedStatus: String = "",
     val changedByUid: String = "",
     val changedByName: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
 )
+
+data class ServerConfig(
+    val serverUrl: String = "",
+    val activeSessionUid: String = "",
+    val authToken: String = "",
+    val lastSyncMs: Long = 0L,
+    val language: String = "en",
+) {
+    val usesRemoteVpnServer: Boolean get() = serverUrl.isNotBlank()
+}
